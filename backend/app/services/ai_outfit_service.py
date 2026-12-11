@@ -102,7 +102,7 @@ Rules:
     client = genai.Client(api_key=settings.gemini_api_key)
 
     primary_model = settings.gemini_model 
-    fallback_model = "gemini-3.8-flash"
+    fallback_model = "gemini-3.6-flash"
     models_to_try = [primary_model]
     if primary_model != fallback_model:
         models_to_try.append(fallback_model)

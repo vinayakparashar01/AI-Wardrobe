@@ -65,7 +65,9 @@ def validate_image_file(image: UploadFile) -> None:
 
     is_jpeg = header.startswith(b"\xff\xd8\xff")
     is_png = header.startswith(b"\x89PNG\r\n\x1a\n")
-    is_webp = header.startswith(b"RIFF") and len(header) >= 12 and header[8:12] == b"WEBP"
+    is_webp = (
+        header.startswith(b"RIFF") and len(header) >= 12 and header[8:12] == b"WEBP"
+    )
 
     if not (is_jpeg or is_png or is_webp):
         raise HTTPException(
