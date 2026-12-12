@@ -4,10 +4,24 @@ from uuid import UUID
 from fastapi import APIRouter, File, Form, UploadFile, status
 
 from app.core.auth import CurrentUser, DBSession
+from app.schemas.clothing_analysis import ClothingAnalysisResponse
 from app.schemas.clothing_item import ClothingItemResponse
+from app.services import clothing_vision_service
 from app.services import clothing_service
 
 router = APIRouter(prefix="/clothing-items", tags=["Clothing"])
+
+
+@router.post(
+    "/analyze",
+    response_model=ClothingAnalysisResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def analyze_clothing_image(
+    current_user: CurrentUser,
+    image: Annotated[UploadFile, File()],
+):
+    return await clothing_vision_service.analyze_clothing_image(image)
 
 
 

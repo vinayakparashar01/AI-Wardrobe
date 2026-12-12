@@ -10,6 +10,8 @@ import cloudinary.uploader
 from dotenv import load_dotenv
 from fastapi import HTTPException, UploadFile, status
 
+from app.core.config import settings
+
 logger = logging.getLogger(__name__)
 
 # Base and Media directories (preserved for backwards compatibility with local /media/ files)
@@ -109,7 +111,7 @@ def extract_public_id_from_url(url: str) -> str | None:
 
 def upload_image_to_cloudinary(
     file: UploadFile,
-    folder: str | None = "clothing",
+    folder: str | None = None,
     **options,
 ) -> CloudinaryUploadResult:
     """Upload a FastAPI UploadFile to Cloudinary.
@@ -148,8 +150,8 @@ def upload_image_to_cloudinary(
         "resource_type": "image",
         **options,
     }
-    if folder and "folder" not in upload_options:
-        upload_options["folder"] = folder
+    if "folder" not in upload_options:
+        upload_options["folder"] = folder or settings.cloudinary_folder
 
     file_obj = getattr(file, "file", file)
     if hasattr(file_obj, "seek"):
@@ -225,7 +227,9 @@ def delete_image_from_cloudinary(
             )
         return response
     except (cloudinary.exceptions.Error, ValueError) as e:
-        logger.error("Cloudinary destroy API error for public_id '%s': %s", public_id, e)
+        logger.error(
+            "Cloudinary destroy API error for public_id '%s': %s", public_id, e
+        )
         raise CloudinaryError(
             f"Cloudinary deletion failed: {e}",
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -259,7 +263,10 @@ def delete_image_file(image_url: str | None) -> None:
             if public_id:
                 try:
                     result = delete_image_from_cloudinary(public_id)
-                    if isinstance(result, dict) and result.get("result") not in ("ok", "not found"):
+                    if isinstance(result, dict) and result.get("result") not in (
+                        "ok",
+                        "not found",
+                    ):
                         logger.warning(
                             "Cloudinary deletion returned non-ok result '%s' for URL '%s' (public_id: '%s')",
                             result.get("result"),
@@ -287,4 +294,9 @@ def delete_image_file(image_url: str | None) -> None:
         try:
             file_path.unlink()
         except OSError as e:
-            logger.error("Failed to delete local image file '%s': %s", file_path, e, exc_info=True)
+            logger.error(
+                "Failed to delete local image file '%s': %s",
+                file_path,
+                e,
+                exc_info=True,
+            )

@@ -39,7 +39,9 @@ async function request(path, options = {}) {
     } catch {
       // Ignore JSON parse errors for error body
     }
-    throw new Error(errorMessage);
+    const err = new Error(errorMessage);
+    err.status = response.status;
+    throw err;
   }
 
   if (response.status === 204) {
@@ -105,6 +107,15 @@ export const api = {
     return request("/clothing-items/", {
       method: "POST",
       body,
+    });
+  },
+
+  analyzeClothing(imageFile) {
+    const formData = new FormData();
+    formData.append("image", imageFile);
+    return request("/clothing-items/analyze", {
+      method: "POST",
+      body: formData,
     });
   },
 

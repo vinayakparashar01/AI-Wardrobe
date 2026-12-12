@@ -1,0 +1,312 @@
+"""Gemini Vision + rembg processing service for AI-powered clothing upload."""
+
+import asyncio
+import base64
+import logging
+import threading
+from io import BytesIO
+
+import numpy as np
+from fastapi import HTTPException, UploadFile, status
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pydantic import ValidationError
+from rembg import new_session, remove
+
+from app.core.config import settings
+from app.schemas.clothing_analysis import (
+    ClothingAnalysisAttributes,
+    ClothingAnalysisResponse,
+    GeminiClothingAnalysisResult,
+)
+from app.services.clothing_service import MAX_IMAGE_SIZE_BYTES, validate_image_file
+
+logger = logging.getLogger(__name__)
+
+_GEMINI_TIMEOUT_SECONDS = 45.0
+_REMBG_MODEL_NAME = "u2net"
+_REMBG_LOCK = threading.Lock()
+_rembg_session = None
+
+# Presentations where ordinary rembg background removal can isolate the garment cleanly
+_SEPARATE_PRESENTATIONS = {"flat_lay", "hanger", "isolated"}
+
+# Keep processed PNG safely under the 5 MB upload limit enforced by create_clothing_item
+_PROCESSED_PNG_TARGET_BYTES = int(MAX_IMAGE_SIZE_BYTES * 0.9)
+_MIN_FOREGROUND_PIXEL_RATIO = 0.01
+_MAX_FOREGROUND_PIXEL_RATIO = 0.985
+
+_ANALYSIS_PROMPT = """You are an AI wardrobe assistant analyzing a photo that a user wants to add as ONE clothing item in their digital wardrobe.
+
+Perform validation, presentation classification, and garment attribute extraction in one pass.
+
+1. VALIDATION RULES (One image = ONE wardrobe item):
+ACCEPT (is_valid_garment = true):
+- A single garment photographed separately (laid flat, on a hanger, or isolated product shot).
+- A single garment held in someone's hands.
+- A pair of shoes (counts as ONE wardrobe item).
+- A single target garment WORN by a person (for example, a T-shirt worn by a person, jeans worn by a person, or a jacket worn by a person). IMPORTANT: Do NOT reject an image merely because the person is also wearing ordinary pants, shoes, or accessories; identify the ONE main focal garment the user clearly intends to catalog.
+
+REJECT (is_valid_garment = false):
+- Full outfit showcase photographs intended to catalog an entire multi-piece outfit as one entry.
+- Multiple separate unattached garments laid out together intended to be added simultaneously.
+- Landscapes, scenery, animals, food, furniture, electronics, memes, text screenshots, or unrelated objects.
+- Unclear, pitch-dark, heavily blurred, or cropped images where no target garment can be reliably identified.
+
+If rejected: set is_valid_garment = false, write a polite, clear rejection_reason explaining why, and leave all garment attributes null.
+
+2. PRESENTATION CLASSIFICATION (only when valid):
+Set garment_presentation to one of:
+- "worn": garment is worn on a person's body.
+- "flat_lay": garment is laid flat on a bed, floor, or table.
+- "hanger": garment is hanging on a hanger or rack.
+- "held": garment is held in someone's hands.
+- "isolated": clean standalone/product shot of the single garment.
+
+3. GARMENT IDENTIFICATION RULES (only when valid):
+Analyze the garment independently from visual evidence. Return null for any uncertain or inapplicable attribute—never invent or hallucinate details.
+- garment_name: concise natural-language name (e.g., "Navy Zip-Up Hoodie", "Light Wash Straight Jeans").
+- category: MUST map to one of "Upper", "Lower", "Shoes", "Accessories", or null if uncertain.
+- main_color: primary visible color of the target garment.
+- secondary_colors: distinct secondary/accent colors, or null if solid or uncertain.
+- pattern: visible pattern/print (e.g., "solid", "striped", "plaid", "graphic print"), or null.
+- fit: visual cut/fit (e.g., "regular", "slim", "relaxed", "oversized"), or null when unclear or inapplicable (like shoes/accessories).
+- sleeve_length: for upper garments when visible (e.g., "short", "long", "sleeveless"), otherwise null.
+- neckline: for upper garments when visible (e.g., "crew neck", "v-neck", "collared", "hooded"), otherwise null.
+- material: ONLY when clearly identifiable from texture (e.g., "denim", "leather", "knit"), otherwise null.
+- distinctive_details: list of clearly visible physical features (e.g., ["chest pocket", "metal zipper"]), or null.
+- description: accurate 1-2 sentence natural-language description of the target garment.
+
+Return ONLY valid JSON matching the requested schema."""
+
+
+def _get_rembg_session():
+    """Return a lazily initialized, thread-safe cached rembg session."""
+    global _rembg_session
+    if _rembg_session is None:
+        with _REMBG_LOCK:
+            if _rembg_session is None:
+                _rembg_session = new_session(_REMBG_MODEL_NAME)
+    return _rembg_session
+
+
+def _decode_and_orient_image(raw_bytes: bytes) -> Image.Image:
+    """Decode raw bytes into a PIL image with EXIF orientation corrected."""
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            transposed = ImageOps.exif_transpose(img)
+            target_mode = "RGBA" if transposed.mode in ("RGBA", "LA", "PA") else "RGB"
+            return transposed.convert(target_mode)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        logger.warning("Could not decode uploaded image bytes: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not decode image file. Please upload a valid JPEG, PNG, or WebP image.",
+        ) from exc
+
+
+def _encode_pil_to_jpeg_bytes(image: Image.Image) -> bytes:
+    """Encode an EXIF-oriented PIL image to JPEG bytes for Gemini Vision input."""
+    buffer = BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=90)
+    return buffer.getvalue()
+
+
+def _encode_pil_to_png_base64(image: Image.Image) -> str:
+    """Encode an RGB PIL image as PNG base64, scaling down only if exceeding upload limits."""
+    working = image.convert("RGB")
+    while True:
+        buffer = BytesIO()
+        working.save(buffer, format="PNG", optimize=True)
+        png_bytes = buffer.getvalue()
+        if len(png_bytes) <= _PROCESSED_PNG_TARGET_BYTES or min(working.size) <= 256:
+            return base64.b64encode(png_bytes).decode("ascii")
+        new_size = (max(256, int(working.width * 0.8)), max(256, int(working.height * 0.8)))
+        working = working.resize(new_size, Image.Resampling.LANCZOS)
+
+
+def _strip_json_markdown_fences(raw_text: str) -> str:
+    """Strip optional markdown code fences around JSON output."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+def _remove_background_to_white_sync(image: Image.Image) -> Image.Image:
+    """Remove background with rembg and composite garment onto pure white (#FFFFFF)."""
+    session = _get_rembg_session()
+    cutout = remove(image, session=session)
+    if not isinstance(cutout, Image.Image):
+        cutout = Image.open(BytesIO(cutout))
+
+    cutout_rgba = cutout.convert("RGBA")
+    alpha = np.asarray(cutout_rgba.getchannel("A"))
+    total_pixels = alpha.size
+    if total_pixels == 0:
+        raise ValueError("Cutout image contains zero pixels.")
+
+    foreground_ratio = float(np.count_nonzero(alpha > 20)) / float(total_pixels)
+    if foreground_ratio < _MIN_FOREGROUND_PIXEL_RATIO:
+        raise ValueError("Foreground garment mask is empty after background removal.")
+    if foreground_ratio > _MAX_FOREGROUND_PIXEL_RATIO:
+        raise ValueError("Background removal did not isolate a distinct foreground region.")
+
+    # Alpha-composite directly onto pure white without recoloring or altering garment pixels
+    white_bg = Image.new("RGBA", cutout_rgba.size, (255, 255, 255, 255))
+    composited = Image.alpha_composite(white_bg, cutout_rgba)
+    return composited.convert("RGB")
+
+
+async def _analyze_with_gemini_once(image_bytes: bytes) -> GeminiClothingAnalysisResult:
+    """Execute a single Gemini Vision request to validate and identify the clothing item."""
+    if not settings.gemini_api_key or settings.gemini_api_key.startswith("your-"):
+        logger.error("Gemini API key is not configured.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI vision service is currently unavailable. Please enter details manually.",
+        )
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
+
+    try:
+        response = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=settings.gemini_model,
+                contents=[_ANALYSIS_PROMPT, image_part],
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": GeminiClothingAnalysisResult,
+                    "thinking_config": {"thinking_budget": 0},
+                },
+            ),
+            timeout=_GEMINI_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        logger.warning(
+            "Gemini vision request timed out after %.1fs using model %s",
+            _GEMINI_TIMEOUT_SECONDS,
+            settings.gemini_model,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI image analysis timed out. Please retry or continue with manual entry.",
+        ) from exc
+    except genai_errors.APIError as exc:
+        logger.warning("Gemini vision API error (%s): %s", exc.code, exc)
+        if exc.code == 429:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Gemini AI quota limit reached. Please try again shortly or continue with manual entry.",
+            ) from exc
+        if exc.code in (404, 500, 502, 503, 504):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Gemini AI service is currently unavailable. Please retry or continue with manual entry.",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI vision service could not process this image. Please try another photo or enter details manually.",
+        ) from exc
+    except Exception as exc:
+        logger.warning("Unexpected error calling Gemini Vision API: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI vision service is currently unavailable. Please retry or continue with manual entry.",
+        ) from exc
+
+    raw_text = getattr(response, "text", None)
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        logger.error("Gemini vision returned empty response text.")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI vision service returned an empty response. Please try again or enter details manually.",
+        )
+
+    try:
+        cleaned_json = _strip_json_markdown_fences(raw_text)
+        return GeminiClothingAnalysisResult.model_validate_json(cleaned_json)
+    except (ValidationError, ValueError) as exc:
+        logger.error("Failed to parse Gemini clothing analysis JSON: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI vision service returned an invalid response. Please try again or enter details manually.",
+        ) from exc
+
+
+async def _try_safe_background_removal(
+    oriented_image: Image.Image,
+    presentation: str | None,
+) -> tuple[str | None, bool, str | None]:
+    """Run rembg only for separately photographed garments; preserve original otherwise."""
+    if presentation not in _SEPARATE_PRESENTATIONS:
+        if presentation == "worn":
+            notice = "Original image preserved because the garment is worn by a person."
+        elif presentation == "held":
+            notice = "Original image preserved because the garment is held in someone's hands."
+        else:
+            notice = "Original image preserved because garment isolation could not be confirmed."
+        return None, False, notice
+
+    try:
+        processed_pil = await asyncio.to_thread(_remove_background_to_white_sync, oriented_image)
+        processed_b64 = await asyncio.to_thread(_encode_pil_to_png_base64, processed_pil)
+        return f"data:image/png;base64,{processed_b64}", True, None
+    except Exception as exc:
+        logger.warning("Background removal fell back to original image: %s", exc)
+        return (
+            None,
+            False,
+            "Original image preserved because background removal could not cleanly isolate the garment.",
+        )
+
+
+async def analyze_clothing_image(image: UploadFile) -> ClothingAnalysisResponse:
+    """Validate an uploaded image, analyze with a single Gemini call, and safely remove background."""
+    # Reuse existing file validation (MIME type, extension, 5 MB limit, magic bytes)
+    validate_image_file(image)
+
+    file_obj = getattr(image, "file", image)
+    file_obj.seek(0)
+    raw_bytes = file_obj.read()
+    file_obj.seek(0)
+
+    oriented_image = await asyncio.to_thread(_decode_and_orient_image, raw_bytes)
+    gemini_bytes = await asyncio.to_thread(_encode_pil_to_jpeg_bytes, oriented_image)
+
+    # Single Gemini Vision request for validation + presentation + attributes
+    analysis = await _analyze_with_gemini_once(gemini_bytes)
+
+    if not analysis.is_valid_garment:
+        reason = (
+            analysis.rejection_reason
+            or "Please upload a clear photo showing one clothing item to add to your wardrobe."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=reason,
+        )
+
+    processed_image, background_removed, background_notice = await _try_safe_background_removal(
+        oriented_image,
+        analysis.garment_presentation,
+    )
+
+    attributes = ClothingAnalysisAttributes.model_validate(analysis.model_dump())
+
+    return ClothingAnalysisResponse(
+        is_valid_garment=True,
+        rejection_reason=None,
+        processed_image=processed_image,
+        background_removed=background_removed,
+        background_notice=background_notice,
+        attributes=attributes,
+    )

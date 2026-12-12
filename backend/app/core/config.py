@@ -9,6 +9,11 @@ class Settings(BaseSettings):
     secret_key: str
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
+    
+    cloudinary_folder: str = "ai-wardrobe-dev"
+    cloudinary_cloud_name: str | None = None
+    cloudinary_api_key: str | None = None
+    cloudinary_api_secret: str | None = None
 
     gemini_api_key: str
     gemini_model: str = "gemini-3.6-flash"

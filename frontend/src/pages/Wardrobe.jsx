@@ -233,6 +233,7 @@ export default function Wardrobe() {
         onClose={closeAddModal}
         eyebrow="WARDROBE"
         title="Add Clothing Piece"
+        maxWidth="600px"
       >
         <ClothingForm
           onSubmit={handleCreatePiece}
@@ -240,6 +241,7 @@ export default function Wardrobe() {
           submitLabel="Add to wardrobe"
           busy={savingPiece}
           error={modalError}
+          enableAiAnalysis
         />
       </Modal>
     </div>

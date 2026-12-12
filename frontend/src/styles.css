@@ -1024,6 +1024,8 @@ button {
 .modal {
     background: #fff;
     width: min(520px, 100%);
+    max-height: 90vh;
+    overflow-y: auto;
     border-radius: 20px;
     padding: 25px;
     box-shadow: 0 25px 70px rgba(0, 0, 0, .18)
@@ -2602,6 +2604,195 @@ button {
 
 .remove-image-btn:hover {
     background: rgba(0, 0, 0, 0.85);
+}
+
+/* AI Clothing Upload, Camera Capture, Status & Editable Details */
+.upload-options-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.upload-source-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.camera-capture-container {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px;
+    background: #faf7f6;
+}
+
+.camera-video-preview {
+    width: 100%;
+    max-height: 260px;
+    border-radius: 10px;
+    background: #141212;
+    object-fit: cover;
+}
+
+.camera-capture-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+}
+
+.upload-preview-wrapper {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.upload-preview-container.processed-white-bg {
+    background: #ffffff;
+    border: 1px solid #e5d8d6;
+}
+
+.preview-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.ai-badge-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+    background: #ffe8eb;
+    border: 1px solid #ffccd2;
+    padding: 4px 10px;
+    border-radius: 999px;
+}
+
+.text-action-btn {
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 2px 4px;
+    text-decoration: underline;
+}
+
+.text-action-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.ai-status-banner {
+    margin-top: 10px;
+    border-radius: 12px;
+    padding: 11px 14px;
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.ai-status-banner.analyzing {
+    flex-direction: row;
+    align-items: center;
+    background: #faf6f5;
+    border: 1px solid #eadcd9;
+    color: var(--ink);
+}
+
+.ai-status-banner.success {
+    flex-direction: row;
+    align-items: center;
+    background: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    color: #166534;
+}
+
+.ai-status-banner.warning {
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    color: #92400e;
+}
+
+.ai-status-banner.rejected {
+    background: #fff5f5;
+    border: 1px solid #fed7d7;
+    color: #c53030;
+}
+
+.ai-status-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.ai-status-header svg {
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.ai-status-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.ai-details-section {
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px;
+    background: #fcfaf9;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.ai-details-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #5b5252;
+}
+
+.ai-details-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.clothing-form select,
+.clothing-form textarea {
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    font: inherit;
+    font-size: 13.5px;
+    background: #fff;
+}
+
+.clothing-form textarea {
+    resize: vertical;
+}
+
+@media (max-width: 560px) {
+    .upload-source-actions,
+    .ai-details-grid {
+        grid-template-columns: 1fr;
+    }
 }
 
 
