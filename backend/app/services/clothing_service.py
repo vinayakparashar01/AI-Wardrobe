@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.clothing_item import ClothingItem
-from app.utils.files import MEDIA_DIR, delete_image_file, upload_image_to_cloudinary
+from app.utils.files import delete_image_file, upload_image_to_cloudinary
 
 MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/jpg"}
@@ -42,7 +42,7 @@ def validate_image_file(image: UploadFile) -> None:
             )
 
     # Validate file size
-    file_obj = getattr(image, "file", image)
+    file_obj = image.file
     file_obj.seek(0, os.SEEK_END)
     size = file_obj.tell()
     file_obj.seek(0)

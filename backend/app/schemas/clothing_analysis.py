@@ -226,47 +226,6 @@ class ClothingAnalysisAttributes(BaseModel):
         return _normalize_optional_string_list(value)
 
 
-class GeminiClothingAnalysisResult(ClothingAnalysisAttributes):
-    """Single-call Gemini Vision structured JSON schema combining validation and identification."""
-
-    is_valid_garment: bool = Field(
-        description=(
-            "True if the image clearly features ONE target clothing item (worn, flat-lay, "
-            "on a hanger, held, or a pair of shoes). False for full outfit showcases, "
-            "multiple separate garments to add together, landscapes, animals, unrelated "
-            "objects, or unclear photos."
-        )
-    )
-    rejection_reason: str | None = Field(
-        default=None,
-        description="Clear, polite reason explaining why the image was rejected; null when valid.",
-    )
-
-    @field_validator("rejection_reason", mode="before")
-    @classmethod
-    def normalize_rejection_reason(cls, value: object) -> str | None:
-        return _normalize_optional_text(value)
-
-    @model_validator(mode="after")
-    def enforce_consistency(self) -> "GeminiClothingAnalysisResult":
-        if self.is_valid_garment:
-            self.rejection_reason = None
-        else:
-            self.garment_name = None
-            self.category = None
-            self.main_color = None
-            self.secondary_colors = None
-            self.pattern = None
-            self.fit = None
-            self.sleeve_length = None
-            self.neckline = None
-            self.material = None
-            self.distinctive_details = None
-            self.description = None
-            self.garment_presentation = None
-        return self
-
-
 class ClothingAnalysisResponse(BaseModel):
     """API response returned by POST /clothing-items/analyze."""
 

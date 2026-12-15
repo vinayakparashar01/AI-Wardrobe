@@ -1,19 +1,20 @@
-"""Gemini Vision + rembg processing service for AI-powered clothing upload."""
+"""Gemini Vision + optional rembg processing service for AI-powered clothing upload."""
 
 import asyncio
 import base64
+import gc
 import logging
+import os
 import threading
 from io import BytesIO
+from pathlib import Path
 
-import numpy as np
 from fastapi import HTTPException, UploadFile, status
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
-from rembg import new_session, remove
 
 from app.core.config import settings
 from app.schemas.clothing_analysis import (
@@ -21,19 +22,24 @@ from app.schemas.clothing_analysis import (
     ClothingAnalysisResponse,
     GeminiClothingAnalysisResult,
 )
-from app.services.clothing_service import MAX_IMAGE_SIZE_BYTES, validate_image_file
 
 logger = logging.getLogger(__name__)
 
-_GEMINI_TIMEOUT_SECONDS = 45.0
-_REMBG_MODEL_NAME = "u2net"
+MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/jpg"}
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
 _REMBG_LOCK = threading.Lock()
 _rembg_session = None
+_rembg_session_model: str | None = None
 
-# Presentations where ordinary rembg background removal can isolate the garment cleanly
+_REMBG_SEMAPHORE = asyncio.Semaphore(1)
+
+_MAX_SIDE = 1024
+_HTTP_422 = 422
+
 _SEPARATE_PRESENTATIONS = {"flat_lay", "hanger", "isolated"}
 
-# Keep processed PNG safely under the 5 MB upload limit enforced by create_clothing_item
 _PROCESSED_PNG_TARGET_BYTES = int(MAX_IMAGE_SIZE_BYTES * 0.9)
 _MIN_FOREGROUND_PIXEL_RATIO = 0.01
 _MAX_FOREGROUND_PIXEL_RATIO = 0.985
@@ -82,23 +88,110 @@ Analyze the garment independently from visual evidence. Return null for any unce
 Return ONLY valid JSON matching the requested schema."""
 
 
+def validate_image_file(image: UploadFile) -> None:
+    """Validate uploaded image MIME type, extension, size (<= 5 MB), and magic bytes."""
+    content_type = (image.content_type or "").lower().strip()
+
+    if not content_type or not content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only image files are allowed",
+        )
+
+    if content_type not in ALLOWED_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported image format. Allowed formats are JPEG, PNG, and WebP.",
+        )
+
+    if image.filename:
+        ext = Path(image.filename).suffix.lower()
+        if ext and ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=f"Unsupported file extension '{ext}'. Allowed formats are JPEG, PNG, and WebP.",
+            )
+
+    file_obj = image.file
+    file_obj.seek(0, os.SEEK_END)
+    size = file_obj.tell()
+    file_obj.seek(0)
+
+    if size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image file is empty.",
+        )
+
+    if size > MAX_IMAGE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="File size exceeds the 5 MB limit.",
+        )
+
+    header = file_obj.read(16)
+    file_obj.seek(0)
+
+    is_jpeg = header.startswith(b"\xff\xd8\xff")
+    is_png = header.startswith(b"\x89PNG\r\n\x1a\n")
+    is_webp = (
+        header.startswith(b"RIFF") and len(header) >= 12 and header[8:12] == b"WEBP"
+    )
+
+    if not (is_jpeg or is_png or is_webp):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image content. File signature does not match JPEG, PNG, or WebP.",
+        )
+
+
 def _get_rembg_session():
-    """Return a lazily initialized, thread-safe cached rembg session."""
-    global _rembg_session
-    if _rembg_session is None:
+    """Lazily initialize and cache the configured rembg ONNX Runtime session."""
+    global _rembg_session, _rembg_session_model
+
+    model_name = settings.rembg_model or "u2netp"
+    if _rembg_session is None or _rembg_session_model != model_name:
         with _REMBG_LOCK:
-            if _rembg_session is None:
-                _rembg_session = new_session(_REMBG_MODEL_NAME)
+            if _rembg_session is None or _rembg_session_model != model_name:
+                import onnxruntime as ort
+
+                opts = ort.SessionOptions()
+                opts.enable_cpu_mem_arena = False
+                opts.enable_mem_pattern = False
+                opts.intra_op_num_threads = 1
+                opts.inter_op_num_threads = 1
+
+                if model_name == "u2netp":
+                    from rembg.sessions.u2netp import U2netpSession
+
+                    _rembg_session = U2netpSession(
+                        model_name,
+                        opts,
+                        ["CPUExecutionProvider"],
+                    )
+                else:
+                    from rembg import new_session
+
+                    _rembg_session = new_session(
+                        model_name,
+                        sess_opts=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                _rembg_session_model = model_name
+
     return _rembg_session
 
 
 def _decode_and_orient_image(raw_bytes: bytes) -> Image.Image:
-    """Decode raw bytes into a PIL image with EXIF orientation corrected."""
+    """Decode raw bytes into a bounded PIL image with EXIF orientation corrected."""
     try:
         with Image.open(BytesIO(raw_bytes)) as img:
             transposed = ImageOps.exif_transpose(img)
             target_mode = "RGBA" if transposed.mode in ("RGBA", "LA", "PA") else "RGB"
-            return transposed.convert(target_mode)
+            result = transposed.convert(target_mode)
+            result.thumbnail((_MAX_SIDE, _MAX_SIDE), Image.Resampling.LANCZOS)
+            return result
+
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         logger.warning("Could not decode uploaded image bytes: %s", exc)
         raise HTTPException(
@@ -117,52 +210,79 @@ def _encode_pil_to_jpeg_bytes(image: Image.Image) -> bytes:
 def _encode_pil_to_png_base64(image: Image.Image) -> str:
     """Encode an RGB PIL image as PNG base64, scaling down only if exceeding upload limits."""
     working = image.convert("RGB")
+
     while True:
         buffer = BytesIO()
         working.save(buffer, format="PNG", optimize=True)
         png_bytes = buffer.getvalue()
+
         if len(png_bytes) <= _PROCESSED_PNG_TARGET_BYTES or min(working.size) <= 256:
             return base64.b64encode(png_bytes).decode("ascii")
-        new_size = (max(256, int(working.width * 0.8)), max(256, int(working.height * 0.8)))
+
+        new_size = (
+            max(256, int(working.width * 0.8)),
+            max(256, int(working.height * 0.8)),
+        )
         working = working.resize(new_size, Image.Resampling.LANCZOS)
 
 
 def _strip_json_markdown_fences(raw_text: str) -> str:
     """Strip optional markdown code fences around JSON output."""
     cleaned = raw_text.strip()
+
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
+
         if lines and lines[0].startswith("```"):
             lines = lines[1:]
+
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
+
         cleaned = "\n".join(lines).strip()
+
     return cleaned
 
 
 def _remove_background_to_white_sync(image: Image.Image) -> Image.Image:
     """Remove background with rembg and composite garment onto pure white (#FFFFFF)."""
+    import numpy as np
+    from rembg import remove
+
     session = _get_rembg_session()
     cutout = remove(image, session=session)
+
     if not isinstance(cutout, Image.Image):
         cutout = Image.open(BytesIO(cutout))
 
     cutout_rgba = cutout.convert("RGBA")
+    del cutout
+
     alpha = np.asarray(cutout_rgba.getchannel("A"))
     total_pixels = alpha.size
+
     if total_pixels == 0:
         raise ValueError("Cutout image contains zero pixels.")
 
     foreground_ratio = float(np.count_nonzero(alpha > 20)) / float(total_pixels)
+    del alpha
+
     if foreground_ratio < _MIN_FOREGROUND_PIXEL_RATIO:
         raise ValueError("Foreground garment mask is empty after background removal.")
-    if foreground_ratio > _MAX_FOREGROUND_PIXEL_RATIO:
-        raise ValueError("Background removal did not isolate a distinct foreground region.")
 
-    # Alpha-composite directly onto pure white without recoloring or altering garment pixels
+    if foreground_ratio > _MAX_FOREGROUND_PIXEL_RATIO:
+        raise ValueError(
+            "Background removal did not isolate a distinct foreground region."
+        )
+
     white_bg = Image.new("RGBA", cutout_rgba.size, (255, 255, 255, 255))
     composited = Image.alpha_composite(white_bg, cutout_rgba)
-    return composited.convert("RGB")
+    result = composited.convert("RGB")
+
+    del white_bg, composited, cutout_rgba
+    gc.collect()
+
+    return result
 
 
 async def _analyze_with_gemini_once(image_bytes: bytes) -> GeminiClothingAnalysisResult:
@@ -188,34 +308,40 @@ async def _analyze_with_gemini_once(image_bytes: bytes) -> GeminiClothingAnalysi
                     "thinking_config": {"thinking_budget": 0},
                 },
             ),
-            timeout=_GEMINI_TIMEOUT_SECONDS,
+            timeout=settings.gemini_timeout_seconds,
         )
-    except asyncio.TimeoutError as exc:
+
+    except (asyncio.TimeoutError, TimeoutError) as exc:
         logger.warning(
             "Gemini vision request timed out after %.1fs using model %s",
-            _GEMINI_TIMEOUT_SECONDS,
+            settings.gemini_timeout_seconds,
             settings.gemini_model,
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI image analysis timed out. Please retry or continue with manual entry.",
         ) from exc
+
     except genai_errors.APIError as exc:
         logger.warning("Gemini vision API error (%s): %s", exc.code, exc)
+
         if exc.code == 429:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Gemini AI quota limit reached. Please try again shortly or continue with manual entry.",
             ) from exc
+
         if exc.code in (404, 500, 502, 503, 504):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Gemini AI service is currently unavailable. Please retry or continue with manual entry.",
             ) from exc
+
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI vision service could not process this image. Please try another photo or enter details manually.",
         ) from exc
+
     except Exception as exc:
         logger.warning("Unexpected error calling Gemini Vision API: %s", exc)
         raise HTTPException(
@@ -224,6 +350,7 @@ async def _analyze_with_gemini_once(image_bytes: bytes) -> GeminiClothingAnalysi
         ) from exc
 
     raw_text = getattr(response, "text", None)
+
     if not isinstance(raw_text, str) or not raw_text.strip():
         logger.error("Gemini vision returned empty response text.")
         raise HTTPException(
@@ -234,6 +361,7 @@ async def _analyze_with_gemini_once(image_bytes: bytes) -> GeminiClothingAnalysi
     try:
         cleaned_json = _strip_json_markdown_fences(raw_text)
         return GeminiClothingAnalysisResult.model_validate_json(cleaned_json)
+
     except (ValidationError, ValueError) as exc:
         logger.error("Failed to parse Gemini clothing analysis JSON: %s", exc)
         raise HTTPException(
@@ -246,7 +374,14 @@ async def _try_safe_background_removal(
     oriented_image: Image.Image,
     presentation: str | None,
 ) -> tuple[str | None, bool, str | None]:
-    """Run rembg only for separately photographed garments; preserve original otherwise."""
+    """Run rembg only when enabled and for separately photographed garments."""
+    if not settings.enable_background_removal:
+        return (
+            None,
+            False,
+            "Background removal is disabled. Original image will be preserved.",
+        )
+
     if presentation not in _SEPARATE_PRESENTATIONS:
         if presentation == "worn":
             notice = "Original image preserved because the garment is worn by a person."
@@ -254,14 +389,28 @@ async def _try_safe_background_removal(
             notice = "Original image preserved because the garment is held in someone's hands."
         else:
             notice = "Original image preserved because garment isolation could not be confirmed."
+
         return None, False, notice
 
     try:
-        processed_pil = await asyncio.to_thread(_remove_background_to_white_sync, oriented_image)
-        processed_b64 = await asyncio.to_thread(_encode_pil_to_png_base64, processed_pil)
+        async with _REMBG_SEMAPHORE:
+            processed_pil = await asyncio.to_thread(
+                _remove_background_to_white_sync,
+                oriented_image,
+            )
+
+            processed_b64 = await asyncio.to_thread(
+                _encode_pil_to_png_base64,
+                processed_pil,
+            )
+
+            del processed_pil
+
         return f"data:image/png;base64,{processed_b64}", True, None
+
     except Exception as exc:
         logger.warning("Background removal fell back to original image: %s", exc)
+
         return (
             None,
             False,
@@ -270,37 +419,49 @@ async def _try_safe_background_removal(
 
 
 async def analyze_clothing_image(image: UploadFile) -> ClothingAnalysisResponse:
-    """Validate an uploaded image, analyze with a single Gemini call, and safely remove background."""
-    # Reuse existing file validation (MIME type, extension, 5 MB limit, magic bytes)
+    """Validate an uploaded image, analyze with Gemini, and optionally remove background."""
     validate_image_file(image)
 
-    file_obj = getattr(image, "file", image)
-    file_obj.seek(0)
-    raw_bytes = file_obj.read()
-    file_obj.seek(0)
+    raw_bytes = await image.read()
+    await image.seek(0)
 
-    oriented_image = await asyncio.to_thread(_decode_and_orient_image, raw_bytes)
-    gemini_bytes = await asyncio.to_thread(_encode_pil_to_jpeg_bytes, oriented_image)
+    oriented_image = await asyncio.to_thread(
+        _decode_and_orient_image,
+        raw_bytes,
+    )
+    del raw_bytes
 
-    # Single Gemini Vision request for validation + presentation + attributes
+    gemini_bytes = await asyncio.to_thread(
+        _encode_pil_to_jpeg_bytes,
+        oriented_image,
+    )
+
     analysis = await _analyze_with_gemini_once(gemini_bytes)
+    del gemini_bytes
 
     if not analysis.is_valid_garment:
         reason = (
             analysis.rejection_reason
             or "Please upload a clear photo showing one clothing item to add to your wardrobe."
         )
+
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=_HTTP_422,
             detail=reason,
         )
 
-    processed_image, background_removed, background_notice = await _try_safe_background_removal(
+    (
+        processed_image,
+        background_removed,
+        background_notice,
+    ) = await _try_safe_background_removal(
         oriented_image,
         analysis.garment_presentation,
     )
 
-    attributes = ClothingAnalysisAttributes.model_validate(analysis.model_dump())
+    attributes = ClothingAnalysisAttributes.model_validate(
+        analysis.model_dump()
+    )
 
     return ClothingAnalysisResponse(
         is_valid_garment=True,

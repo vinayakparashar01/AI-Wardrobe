@@ -184,7 +184,7 @@ def isolate_media_directory(tmp_path, monkeypatch):
     test_media_dir.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr("app.utils.files.MEDIA_DIR", test_media_dir)
-    monkeypatch.setattr("app.services.clothing_service.MEDIA_DIR", test_media_dir)
+
     return test_media_dir
 
 
