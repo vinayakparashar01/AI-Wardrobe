@@ -92,6 +92,7 @@ export default function Wardrobe() {
         category: formData.category,
         color: formData.color,
         image: formData.imageFile,
+        ai_details: formData.aiDetails,
       });
 
       setItems((prev) => [createdItem, ...prev]);

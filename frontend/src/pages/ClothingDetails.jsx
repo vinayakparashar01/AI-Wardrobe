@@ -15,6 +15,32 @@ import {
 import { formatCategorySlot } from "../constants";
 import { useToast } from "../components/Toast";
 
+const PRESENTATION_LABELS = {
+  flat_lay: "Flat-lay",
+  hanger: "On hanger",
+  isolated: "Isolated product",
+  worn: "Worn by person",
+  held: "Held in hands",
+};
+
+function toDisplayList(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof value === "string") {
+    return value
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function formatPresentation(value) {
+  if (!value || typeof value !== "string") return "";
+  return PRESENTATION_LABELS[value] || value.replace(/_/g, " ");
+}
+
 export default function ClothingDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -78,6 +104,7 @@ export default function ClothingDetails() {
         color: formData.color,
         image: formData.imageFile,
         remove_image: formData.removeImage,
+        ai_details: formData.aiDetails,
       });
 
       setItem(updated);
@@ -100,6 +127,32 @@ export default function ClothingDetails() {
   if (loading) return <Loading message="Loading piece details…" />;
   if (error) return <ErrorAlert message={error} onRetry={() => navigate("/wardrobe")} />;
   if (!item) return null;
+
+  const aiDetails = item.ai_details || null;
+  const secondaryColors = toDisplayList(aiDetails?.secondary_colors);
+  const distinctiveDetails = toDisplayList(aiDetails?.distinctive_details);
+  const aiMetaRows = [
+    {
+      label: "Secondary Colors",
+      value: secondaryColors.length ? secondaryColors.join(", ") : "",
+    },
+    { label: "Pattern", value: aiDetails?.pattern || "" },
+    { label: "Fit", value: aiDetails?.fit || "" },
+    { label: "Sleeve Length", value: aiDetails?.sleeve_length || "" },
+    { label: "Neckline", value: aiDetails?.neckline || "" },
+    { label: "Material", value: aiDetails?.material || "" },
+    {
+      label: "Presentation",
+      value: formatPresentation(aiDetails?.garment_presentation),
+    },
+  ].filter((row) => Boolean(row.value && String(row.value).trim()));
+
+  const aiDescription =
+    typeof aiDetails?.description === "string" ? aiDetails.description.trim() : "";
+
+  const hasAiSection = Boolean(
+    aiDescription || aiMetaRows.length > 0 || distinctiveDetails.length > 0
+  );
 
   return (
     <div>
@@ -133,6 +186,43 @@ export default function ClothingDetails() {
               </strong>
             </div>
           </div>
+
+          {hasAiSection && (
+            <div className="detail-ai-card">
+              <div className="detail-ai-header">
+                <Sparkles size={14} />
+                <span>Garment Details</span>
+              </div>
+
+              {aiDescription && (
+                <p className="detail-ai-description">{aiDescription}</p>
+              )}
+
+              {aiMetaRows.length > 0 && (
+                <div className="detail-ai-grid">
+                  {aiMetaRows.map((row) => (
+                    <div key={row.label} className="detail-ai-field">
+                      <span>{row.label}</span>
+                      <strong>{row.value}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {distinctiveDetails.length > 0 && (
+                <div className="detail-ai-tags-group">
+                  <span className="detail-ai-tags-label">Distinctive Details</span>
+                  <div className="detail-ai-tags">
+                    {distinctiveDetails.map((detail) => (
+                      <span key={detail} className="detail-ai-tag">
+                        {detail}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="detail-actions">
             <Button

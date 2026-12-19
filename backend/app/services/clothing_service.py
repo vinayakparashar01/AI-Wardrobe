@@ -1,6 +1,7 @@
 import asyncio
 import os
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, UploadFile, status
@@ -8,7 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.clothing_item import ClothingItem
+from app.schemas.clothing_item import normalize_ai_details
 from app.utils.files import delete_image_file, upload_image_to_cloudinary
+
+_UNSET = object()
 
 MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/jpg"}
@@ -90,7 +94,9 @@ async def create_clothing_item(
     category: str,
     color: str,
     image: UploadFile | None = None,
+    ai_details: dict[str, Any] | None = None,
 ) -> ClothingItem:
+    normalized_ai_details = normalize_ai_details(ai_details) if ai_details is not None else None
     image_url = await _save_image(image) if image else None
 
     item = ClothingItem(
@@ -99,6 +105,7 @@ async def create_clothing_item(
         category=category,
         color=color,
         image_url=image_url,
+        ai_details=normalized_ai_details,
     )
 
     db.add(item)
@@ -164,12 +171,15 @@ async def update_clothing_item(
     color: str,
     image: UploadFile | None = None,
     remove_image: bool = False,
+    ai_details: dict[str, Any] | None | object = _UNSET,
 ) -> ClothingItem:
     item = await get_clothing_item(db, user_id, clothing_id)
 
     item.name = name
     item.category = category
     item.color = color
+    if ai_details is not _UNSET:
+        item.ai_details = normalize_ai_details(ai_details)
 
     old_image_to_delete = None
     new_image_url = None

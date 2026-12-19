@@ -1,5 +1,6 @@
 """Tests for clothing items CRUD, authorization, validation, and image upload."""
 
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -908,3 +909,174 @@ async def test_update_clothing_rejects_unsupported_format(
     fetch_res = await async_client.get(f"/clothing-items/{item_id}", headers=test_user["headers"])
     assert fetch_res.status_code == 200
     assert fetch_res.json()["image_url"] == mock_url
+
+
+# ---------------------------------------------------------------------------
+# 7. AI Details Persistence & Null Backward Compatibility
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_create_and_fetch_clothing_item_persists_ai_details(
+    async_client: AsyncClient,
+    test_user: dict,
+):
+    """Complete ai_details JSON is normalized, persisted in DB, and returned in list and detail responses."""
+    ai_payload = {
+        "garment_name": "Navy Zip Hoodie",
+        "category": "Upper",
+        "main_color": "Navy Blue",
+        "secondary_colors": ["White", "Grey"],
+        "pattern": "solid",
+        "fit": "relaxed",
+        "sleeve_length": "long",
+        "neckline": "hooded",
+        "material": "cotton fleece",
+        "distinctive_details": ["metal zipper", "kangaroo pocket"],
+        "description": "A relaxed-fit navy blue cotton fleece zip hoodie with white drawstrings.",
+        "garment_presentation": "flat_lay",
+    }
+
+    create_res = await async_client.post(
+        "/clothing-items/",
+        headers=test_user["headers"],
+        data={
+            "name": "Navy Zip Hoodie",
+            "category": "Upper",
+            "color": "Navy Blue",
+            "ai_details": json.dumps(ai_payload),
+        },
+    )
+
+    assert create_res.status_code == 201
+    created = create_res.json()
+    assert created["ai_details"] == ai_payload
+
+    list_res = await async_client.get("/clothing-items/", headers=test_user["headers"])
+    assert list_res.status_code == 200
+    assert list_res.json()[0]["ai_details"] == ai_payload
+
+    detail_res = await async_client.get(
+        f"/clothing-items/{created['id']}",
+        headers=test_user["headers"],
+    )
+    assert detail_res.status_code == 200
+    assert detail_res.json()["ai_details"] == ai_payload
+
+
+@pytest.mark.asyncio
+async def test_update_clothing_item_preserves_updates_and_clears_ai_details(
+    async_client: AsyncClient,
+    test_user: dict,
+):
+    """Omitting ai_details on PUT preserves existing details; passing updated or empty ai_details updates or clears them."""
+    initial_ai = {
+        "secondary_colors": ["White"],
+        "pattern": "striped",
+        "fit": "regular",
+        "sleeve_length": "short",
+        "neckline": "crew neck",
+        "material": "cotton",
+        "distinctive_details": ["ribbed collar"],
+        "description": "A striped crewneck cotton tee.",
+        "garment_presentation": "hanger",
+    }
+
+    create_res = await async_client.post(
+        "/clothing-items/",
+        headers=test_user["headers"],
+        data={
+            "name": "Striped Tee",
+            "category": "Upper",
+            "color": "Navy",
+            "ai_details": json.dumps(initial_ai),
+        },
+    )
+    assert create_res.status_code == 201
+    item_id = create_res.json()["id"]
+
+    # 1. Update core fields without sending ai_details -> preserves existing ai_details
+    preserve_res = await async_client.put(
+        f"/clothing-items/{item_id}",
+        headers=test_user["headers"],
+        data={"name": "Favorite Striped Tee", "category": "Upper", "color": "Navy"},
+    )
+    assert preserve_res.status_code == 200
+    assert preserve_res.json()["name"] == "Favorite Striped Tee"
+    assert preserve_res.json()["ai_details"] == initial_ai
+
+    # 2. Update with modified ai_details (including comma-separated list inputs)
+    updated_ai = {
+        **initial_ai,
+        "secondary_colors": "White, Cream",
+        "distinctive_details": "ribbed collar, chest pocket",
+        "fit": "relaxed",
+    }
+    update_ai_res = await async_client.put(
+        f"/clothing-items/{item_id}",
+        headers=test_user["headers"],
+        data={
+            "name": "Favorite Striped Tee",
+            "category": "Upper",
+            "color": "Navy",
+            "ai_details": json.dumps(updated_ai),
+        },
+    )
+    assert update_ai_res.status_code == 200
+    saved_ai = update_ai_res.json()["ai_details"]
+    assert saved_ai["secondary_colors"] == ["White", "Cream"]
+    assert saved_ai["distinctive_details"] == ["ribbed collar", "chest pocket"]
+    assert saved_ai["fit"] == "relaxed"
+
+    # 3. Explicitly clear ai_details -> sets ai_details back to None
+    clear_res = await async_client.put(
+        f"/clothing-items/{item_id}",
+        headers=test_user["headers"],
+        data={
+            "name": "Favorite Striped Tee",
+            "category": "Upper",
+            "color": "Navy",
+            "ai_details": "null",
+        },
+    )
+    assert clear_res.status_code == 200
+    assert clear_res.json()["ai_details"] is None
+
+
+@pytest.mark.asyncio
+async def test_manual_clothing_item_works_with_null_ai_details_and_rejects_invalid_json(
+    async_client: AsyncClient,
+    test_user: dict,
+):
+    """Items created without ai_details have ai_details=None, and invalid JSON ai_details returns 422."""
+    manual_res = await async_client.post(
+        "/clothing-items/",
+        headers=test_user["headers"],
+        data={"name": "Plain Chino", "category": "Lower", "color": "Beige"},
+    )
+    assert manual_res.status_code == 201
+    assert manual_res.json()["ai_details"] is None
+
+    invalid_json_res = await async_client.post(
+        "/clothing-items/",
+        headers=test_user["headers"],
+        data={
+            "name": "Bad AI Payload",
+            "category": "Upper",
+            "color": "Black",
+            "ai_details": "{not-valid-json",
+        },
+    )
+    assert invalid_json_res.status_code == 422
+
+    non_object_res = await async_client.post(
+        "/clothing-items/",
+        headers=test_user["headers"],
+        data={
+            "name": "List AI Payload",
+            "category": "Upper",
+            "color": "Black",
+            "ai_details": '["not", "an", "object"]',
+        },
+    )
+    assert non_object_res.status_code == 422

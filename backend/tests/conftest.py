@@ -33,6 +33,7 @@ from app.models.outfit_item import OutfitItem  # noqa: F401
 from app.models.user import User
 from fastapi.testclient import TestClient
 from httpx import ASGITransport
+from sqlalchemy import text
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -108,6 +109,9 @@ def verify_and_init_test_database():
         try:
             async with test_engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
+                await conn.execute(
+                    text("ALTER TABLE clothing_items ADD COLUMN IF NOT EXISTS ai_details JSONB")
+                )
         except Exception as exc:
             raise RuntimeError(
                 "FAILED TO INITIALIZE TEST DATABASE: Could not connect to 'ai_wardrobe_test'. "

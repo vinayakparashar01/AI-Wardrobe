@@ -1,14 +1,27 @@
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, UploadFile, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 
 from app.core.auth import CurrentUser, DBSession
 from app.schemas.clothing_analysis import ClothingAnalysisResponse
-from app.schemas.clothing_item import ClothingItemResponse
+from app.schemas.clothing_item import ClothingItemResponse, normalize_ai_details
 from app.services import clothing_analysis_client, clothing_service
 
 router = APIRouter(prefix="/clothing-items", tags=["Clothing"])
+
+
+def _parse_ai_details_or_422(raw_ai_details: str | None) -> dict[str, Any] | None:
+    """Parse optional JSON-encoded ai_details form field or raise HTTP 422."""
+    if raw_ai_details is None:
+        return None
+    try:
+        return normalize_ai_details(raw_ai_details)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(
@@ -35,9 +48,17 @@ async def create_clothing_item(
     category: Annotated[str, Form()],
     color: Annotated[str, Form()],
     image: Annotated[UploadFile | None, File()] = None,
+    ai_details: Annotated[str | None, Form()] = None,
 ):
+    parsed_ai_details = _parse_ai_details_or_422(ai_details)
     return await clothing_service.create_clothing_item(
-        db, current_user.id, name, category, color, image
+        db,
+        current_user.id,
+        name,
+        category,
+        color,
+        image,
+        ai_details=parsed_ai_details,
     )
 
 
@@ -77,7 +98,21 @@ async def update_clothing_item(
     color: Annotated[str, Form()],
     image: Annotated[UploadFile | None, File()] = None,
     remove_image: Annotated[bool, Form()] = False,
+    ai_details: Annotated[str | None, Form()] = None,
 ):
+    if ai_details is None:
+        return await clothing_service.update_clothing_item(
+            db,
+            current_user.id,
+            clothing_id,
+            name,
+            category,
+            color,
+            image,
+            remove_image,
+        )
+
+    parsed_ai_details = _parse_ai_details_or_422(ai_details)
     return await clothing_service.update_clothing_item(
         db,
         current_user.id,
@@ -87,4 +122,5 @@ async def update_clothing_item(
         color,
         image,
         remove_image,
+        ai_details=parsed_ai_details,
     )

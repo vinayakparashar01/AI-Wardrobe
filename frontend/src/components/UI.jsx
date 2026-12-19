@@ -420,6 +420,26 @@ function dataUrlToFile(dataUrl, filename = "processed-garment.png") {
   return new File([bytes], filename, { type: mimeType });
 }
 
+function formatAttributeList(value) {
+  if (Array.isArray(value)) {
+    return value.join(", ");
+  }
+  return typeof value === "string" ? value : "";
+}
+
+function parseAttributeList(value) {
+  if (Array.isArray(value)) {
+    const cleaned = value.map((item) => String(item).trim()).filter(Boolean);
+    return cleaned.length ? cleaned : null;
+  }
+  if (typeof value !== "string") return null;
+  const cleaned = value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return cleaned.length ? cleaned : null;
+}
+
 export function ClothingForm({
   initialValues = {},
   onSubmit,
@@ -429,6 +449,7 @@ export function ClothingForm({
   error = "",
   enableAiAnalysis = false,
 }) {
+  const initialAiDetails = initialValues.ai_details || null;
   const [name, setName] = useState(initialValues.name || "");
   const [category, setCategory] = useState(initialValues.category || "Upper");
   const [color, setColor] = useState(initialValues.color || "");
@@ -448,18 +469,25 @@ export function ClothingForm({
   const [backgroundNotice, setBackgroundNotice] = useState("");
   const [aiStatus, setAiStatus] = useState("idle"); // idle | analyzing | success | rejected | error | manual
   const [aiError, setAiError] = useState("");
-  const [aiDetailsExpanded, setAiDetailsExpanded] = useState(false);
+  const [aiDetailsExpanded, setAiDetailsExpanded] = useState(Boolean(initialAiDetails));
+  const [baseAiDetails, setBaseAiDetails] = useState(initialAiDetails);
 
-  // Editable AI-detected attributes (kept in frontend state; existing DB save contract unchanged)
-  const [secondaryColors, setSecondaryColors] = useState("");
-  const [pattern, setPattern] = useState("");
-  const [fit, setFit] = useState("");
-  const [sleeveLength, setSleeveLength] = useState("");
-  const [neckline, setNeckline] = useState("");
-  const [material, setMaterial] = useState("");
-  const [distinctiveDetails, setDistinctiveDetails] = useState("");
-  const [description, setDescription] = useState("");
-  const [garmentPresentation, setGarmentPresentation] = useState("");
+  // Editable AI-detected attributes
+  const [secondaryColors, setSecondaryColors] = useState(
+    formatAttributeList(initialAiDetails?.secondary_colors)
+  );
+  const [pattern, setPattern] = useState(initialAiDetails?.pattern || "");
+  const [fit, setFit] = useState(initialAiDetails?.fit || "");
+  const [sleeveLength, setSleeveLength] = useState(initialAiDetails?.sleeve_length || "");
+  const [neckline, setNeckline] = useState(initialAiDetails?.neckline || "");
+  const [material, setMaterial] = useState(initialAiDetails?.material || "");
+  const [distinctiveDetails, setDistinctiveDetails] = useState(
+    formatAttributeList(initialAiDetails?.distinctive_details)
+  );
+  const [description, setDescription] = useState(initialAiDetails?.description || "");
+  const [garmentPresentation, setGarmentPresentation] = useState(
+    initialAiDetails?.garment_presentation || ""
+  );
 
   // Camera capture states
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -511,6 +539,7 @@ export function ClothingForm({
   }, [cameraOpen]);
 
   const clearAiAttributes = () => {
+    setBaseAiDetails(null);
     setSecondaryColors("");
     setPattern("");
     setFit("");
@@ -525,23 +554,20 @@ export function ClothingForm({
 
   const applyDetectedAttributes = (attrs) => {
     if (!attrs) return;
+    setBaseAiDetails(attrs);
     if (attrs.garment_name) setName(String(attrs.garment_name).slice(0, 100));
     if (attrs.category && ["Upper", "Lower", "Shoes", "Accessories"].includes(attrs.category)) {
       setCategory(attrs.category);
     }
     if (attrs.main_color) setColor(String(attrs.main_color).slice(0, 50));
 
-    setSecondaryColors(
-      Array.isArray(attrs.secondary_colors) ? attrs.secondary_colors.join(", ") : ""
-    );
+    setSecondaryColors(formatAttributeList(attrs.secondary_colors));
     setPattern(attrs.pattern || "");
     setFit(attrs.fit || "");
     setSleeveLength(attrs.sleeve_length || "");
     setNeckline(attrs.neckline || "");
     setMaterial(attrs.material || "");
-    setDistinctiveDetails(
-      Array.isArray(attrs.distinctive_details) ? attrs.distinctive_details.join(", ") : ""
-    );
+    setDistinctiveDetails(formatAttributeList(attrs.distinctive_details));
     setDescription(attrs.description || "");
     setGarmentPresentation(attrs.garment_presentation || "");
     setAiDetailsExpanded(true);
@@ -797,6 +823,9 @@ export function ClothingForm({
     setAiStatus("idle");
     setAiError("");
     setFileError("");
+    if (enableAiAnalysis) {
+      clearAiAttributes();
+    }
     if (galleryInputRef.current) galleryInputRef.current.value = "";
     if (mobileCameraInputRef.current) mobileCameraInputRef.current.value = "";
     if (initialValues.image_url) {
@@ -814,28 +843,46 @@ export function ClothingForm({
     }
   };
 
+  const buildAiDetailsPayload = () => {
+    const parsedSecondaryColors = parseAttributeList(secondaryColors);
+    const parsedDistinctiveDetails = parseAttributeList(distinctiveDetails);
+    const editedFields = {
+      secondary_colors: parsedSecondaryColors,
+      pattern: pattern.trim() || null,
+      fit: fit.trim() || null,
+      sleeve_length: sleeveLength.trim() || null,
+      neckline: neckline.trim() || null,
+      material: material.trim() || null,
+      distinctive_details: parsedDistinctiveDetails,
+      description: description.trim() || null,
+      garment_presentation: garmentPresentation.trim() || null,
+    };
+
+    const hasEditedValues = Object.values(editedFields).some((value) =>
+      Array.isArray(value) ? value.length > 0 : Boolean(value)
+    );
+
+    if (!baseAiDetails && !hasEditedValues) {
+      return initialAiDetails ? null : undefined;
+    }
+
+    return {
+      ...(baseAiDetails || {}),
+      ...editedFields,
+    };
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
     if (fileError || aiStatus === "analyzing") return;
+    const aiDetails = buildAiDetailsPayload();
     onSubmit({
       name,
       category,
       color,
       imageFile: processedImageFile || imageFile || originalImageFile,
       removeImage: removeImage && !imageFile && !processedImageFile && !originalImageFile,
-      aiAttributes: enableAiAnalysis
-        ? {
-            secondary_colors: secondaryColors,
-            pattern,
-            fit,
-            sleeve_length: sleeveLength,
-            neckline,
-            material,
-            distinctive_details: distinctiveDetails,
-            description,
-            garment_presentation: garmentPresentation,
-          }
-        : undefined,
+      aiDetails,
     });
   };
 
@@ -1081,7 +1128,7 @@ export function ClothingForm({
         </div>
       </div>
 
-      {enableAiAnalysis && (aiStatus === "success" || aiDetailsExpanded) && (
+      {(enableAiAnalysis ? (aiStatus === "success" || aiDetailsExpanded) : Boolean(initialAiDetails && aiDetailsExpanded)) && (
         <div className="ai-details-section">
           <div className="ai-details-header">
             <span>AI-Detected Details (Editable)</span>

@@ -82,6 +82,13 @@ function objectToFormData(payload) {
   if (shouldRemove && !(payload.image instanceof File)) {
     formData.append("remove_image", "true");
   }
+  const aiDetails = payload.ai_details ?? payload.aiDetails;
+  if (aiDetails !== undefined) {
+    formData.append(
+      "ai_details",
+      aiDetails === null ? "null" : JSON.stringify(aiDetails)
+    );
+  }
   return formData;
 }
 
