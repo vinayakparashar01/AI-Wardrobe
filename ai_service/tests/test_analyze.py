@@ -3,11 +3,13 @@
 import asyncio
 import base64
 import json
+import logging
 import sys
 from io import BytesIO
 from types import ModuleType
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 import pytest_asyncio
 from fastapi import status
@@ -16,7 +18,8 @@ from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
 from app.app import app
-from app.core.config import settings
+from app.core.config import Settings, settings
+from app.schemas.clothing_analysis import GeminiClothingAnalysisResult
 from app.services import clothing_vision_service
 
 TEST_SECRET = "test-shared-ai-secret-123"
@@ -76,6 +79,10 @@ async def ai_client(monkeypatch: pytest.MonkeyPatch):
     """Async HTTP client configured with valid Gemini key and shared secret."""
     monkeypatch.setattr(settings, "ai_service_secret", TEST_SECRET)
     monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key-for-tests")
+    monkeypatch.setattr(settings, "gemini_model", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(settings, "gemini_fallback_model", "gemini-3.8-flash")
+    monkeypatch.setattr(settings, "gemini_max_retries", 2)
+    monkeypatch.setattr(settings, "gemini_retry_backoff_seconds", 1.0)
     monkeypatch.setattr(settings, "enable_background_removal", True)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -424,12 +431,276 @@ async def test_analyze_rembg_empty_mask_falls_back_gracefully_to_original(
     assert data["attributes"]["garment_name"] == "Black Cap"
 
 
+def _valid_gemini_response(garment_name: str = "Navy Crewneck T-Shirt") -> MagicMock:
+    """Build a mock Gemini response object with valid worn-garment JSON."""
+    mock_res = MagicMock()
+    mock_res.text = json.dumps(
+        {
+            "is_valid_garment": True,
+            "rejection_reason": None,
+            "garment_name": garment_name,
+            "category": "Upper",
+            "main_color": "Navy Blue",
+            "secondary_colors": None,
+            "pattern": "solid",
+            "fit": "regular",
+            "sleeve_length": "short",
+            "neckline": "crew neck",
+            "material": "cotton",
+            "distinctive_details": None,
+            "description": "A short-sleeve navy blue crewneck t-shirt.",
+            "garment_presentation": "worn",
+        }
+    )
+    return mock_res
+
+
+def test_default_model_and_retry_settings(monkeypatch: pytest.MonkeyPatch):
+    """Settings defaults reflect primary/fallback models and coordinated retry/timeout budget."""
+    for env_key in (
+        "GEMINI_MODEL",
+        "GEMINI_FALLBACK_MODEL",
+        "GEMINI_TIMEOUT_SECONDS",
+        "GEMINI_MAX_RETRIES",
+        "GEMINI_RETRY_BACKOFF_SECONDS",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    fresh = Settings(_env_file=None)
+    assert fresh.gemini_model == "gemini-3.5-flash-lite"
+    assert fresh.gemini_fallback_model == "gemini-3.8-flash"
+    assert fresh.gemini_timeout_seconds == 12.0
+    assert fresh.gemini_max_retries == 2
+    assert fresh.gemini_retry_backoff_seconds == 1.0
+
+
 @pytest.mark.asyncio
-async def test_analyze_gemini_timeout_no_retry_returns_503(
+async def test_analyze_primary_model_success_does_not_call_fallback(
+    ai_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Primary model success uses gemini-3.5-flash-lite once with no fallback."""
+    mock_generate = AsyncMock(return_value=_valid_gemini_response())
+    _install_mock_gemini_client(monkeypatch, mock_generate)
+
+    with caplog.at_level(logging.INFO, logger=clothing_vision_service.__name__):
+        response = await ai_client.post(
+            "/analyze",
+            headers=_auth_headers(),
+            files={"image": ("shirt.jpg", _make_jpeg_bytes(), "image/jpeg")},
+        )
+
+    assert response.status_code == 200
+    assert mock_generate.await_count == 1
+    call_kwargs = mock_generate.await_args.kwargs
+    assert call_kwargs["model"] == "gemini-3.5-flash-lite"
+    assert call_kwargs["contents"][0] == clothing_vision_service._ANALYSIS_PROMPT
+    assert call_kwargs["config"]["response_schema"] is GeminiClothingAnalysisResult
+    assert "model=gemini-3.5-flash-lite" in caplog.text
+    assert "attempt=1/3" in caplog.text
+    assert "response_time=" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transient_error",
+    [
+        genai_errors.APIError(503, {"error": {"code": 503, "message": "Overloaded"}}, None),
+        genai_errors.APIError(429, {"error": {"code": 429, "message": "Rate limit"}}, None),
+        genai_errors.APIError(408, {"error": {"code": 408, "message": "Request timeout"}}, None),
+        genai_errors.APIError(500, {"error": {"code": 500, "message": "Internal error"}}, None),
+        asyncio.TimeoutError(),
+        httpx.ReadTimeout("network timeout"),
+    ],
+)
+async def test_analyze_retries_temporary_errors_with_exponential_backoff(
+    transient_error: Exception,
+    ai_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Temporary errors retry on primary with exponential backoff and succeed without fallback."""
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(clothing_vision_service.asyncio, "sleep", fake_sleep)
+    mock_generate = AsyncMock(
+        side_effect=[transient_error, transient_error, _valid_gemini_response()]
+    )
+    _install_mock_gemini_client(monkeypatch, mock_generate)
+
+    with caplog.at_level(logging.INFO, logger=clothing_vision_service.__name__):
+        response = await ai_client.post(
+            "/analyze",
+            headers=_auth_headers(),
+            files={"image": ("shirt.jpg", _make_jpeg_bytes(), "image/jpeg")},
+        )
+
+    assert response.status_code == 200
+    assert mock_generate.await_count == 3
+    assert all(
+        call.kwargs["model"] == "gemini-3.5-flash-lite"
+        for call in mock_generate.await_args_list
+    )
+    assert sleep_delays == [1.0, 2.0]
+    assert "attempt=1/3" in caplog.text
+    assert "attempt=2/3" in caplog.text
+    assert "attempt=3/3" in caplog.text
+    assert "reason=" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_analyze_primary_exhausts_retries_then_fallback_succeeds(
+    ai_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """When primary fails after retries, fallback model runs with identical prompt and schema."""
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(clothing_vision_service.asyncio, "sleep", fake_sleep)
+    server_err = genai_errors.APIError(
+        503,
+        {"error": {"code": 503, "message": "Model overloaded"}},
+        None,
+    )
+    mock_generate = AsyncMock(
+        side_effect=[
+            server_err,
+            server_err,
+            server_err,
+            _valid_gemini_response("Fallback Hoodie"),
+        ]
+    )
+    _install_mock_gemini_client(monkeypatch, mock_generate)
+
+    with caplog.at_level(logging.INFO, logger=clothing_vision_service.__name__):
+        response = await ai_client.post(
+            "/analyze",
+            headers=_auth_headers(),
+            files={"image": ("shirt.jpg", _make_jpeg_bytes(), "image/jpeg")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["attributes"]["garment_name"] == "Fallback Hoodie"
+    assert mock_generate.await_count == 4
+    models_called = [call.kwargs["model"] for call in mock_generate.await_args_list]
+    assert models_called == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ]
+    primary_call = mock_generate.await_args_list[0].kwargs
+    fallback_call = mock_generate.await_args_list[-1].kwargs
+    assert primary_call["config"]["thinking_config"] == {"thinking_level": "MINIMAL"}
+    assert fallback_call["config"]["thinking_config"] == {"thinking_level": "LOW"}
+    assert "thinking_budget" not in primary_call["config"]["thinking_config"]
+    assert "thinking_budget" not in fallback_call["config"]["thinking_config"]
+    assert primary_call["contents"][0] == clothing_vision_service._ANALYSIS_PROMPT
+    assert fallback_call["contents"][0] == clothing_vision_service._ANALYSIS_PROMPT
+    assert primary_call["contents"][1].inline_data.mime_type == "image/jpeg"
+    assert fallback_call["contents"][1].inline_data.mime_type == "image/jpeg"
+    assert primary_call["config"]["response_mime_type"] == "application/json"
+    assert fallback_call["config"]["response_mime_type"] == "application/json"
+    assert primary_call["config"]["response_schema"] is GeminiClothingAnalysisResult
+    assert fallback_call["config"]["response_schema"] is GeminiClothingAnalysisResult
+    assert sleep_delays == [1.0, 2.0]
+    assert "falling back to gemini-3.8-flash" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_thinking_config"),
+    [
+        ("gemini-3.5-flash-lite", {"thinking_level": "MINIMAL"}),
+        ("gemini-3.8-flash", {"thinking_level": "LOW"}),
+        ("gemini-3.6-flash", {"thinking_level": "LOW"}),
+        ("gemini-2.5-flash", {"thinking_budget": 0}),
+    ],
+)
+def test_thinking_config_for_model_compatibility(
+    model_name: str,
+    expected_thinking_config: dict[str, object],
+):
+    """Each Gemini model receives only a compatible thinking_config."""
+    assert (
+        clothing_vision_service._thinking_config_for_model(model_name)
+        == expected_thinking_config
+    )
+
+
+@pytest.mark.asyncio
+async def test_analyze_fallback_validation_error_is_logged_clearly(
+    ai_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Configuration or API validation error from fallback is not retried and is logged clearly."""
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(clothing_vision_service.asyncio, "sleep", fake_sleep)
+    primary_err = genai_errors.APIError(
+        503,
+        {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Overloaded"}},
+        None,
+    )
+    fallback_err = genai_errors.APIError(
+        400,
+        {
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Invalid thinking configuration",
+            }
+        },
+        None,
+    )
+    mock_generate = AsyncMock(
+        side_effect=[primary_err, primary_err, primary_err, fallback_err]
+    )
+    _install_mock_gemini_client(monkeypatch, mock_generate)
+
+    with caplog.at_level(logging.INFO, logger=clothing_vision_service.__name__):
+        response = await ai_client.post(
+            "/analyze",
+            headers=_auth_headers(),
+            files={"image": ("shirt.jpg", _make_jpeg_bytes(), "image/jpeg")},
+        )
+
+    assert response.status_code == 502
+    assert mock_generate.await_count == 4
+    assert sleep_delays == [1.0, 2.0]
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any(
+        "Fallback Gemini model gemini-3.8-flash failed with configuration/API validation error"
+        in r.message
+        and "400" in r.message
+        and "INVALID_ARGUMENT" in r.message
+        and "Invalid thinking configuration" in r.message
+        for r in error_records
+    )
+
+
+@pytest.mark.asyncio
+async def test_analyze_gemini_timeout_exhausts_retries_and_fallback_returns_503(
     ai_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Timeout sends only 1 Gemini request and returns HTTP 503."""
+    """Timeouts retry up to configured limit on both primary and fallback, then return HTTP 503."""
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(clothing_vision_service.asyncio, "sleep", fake_sleep)
     mock_generate = AsyncMock(side_effect=asyncio.TimeoutError())
     _install_mock_gemini_client(monkeypatch, mock_generate)
 
@@ -440,16 +711,23 @@ async def test_analyze_gemini_timeout_no_retry_returns_503(
     )
 
     assert response.status_code == 503
-    assert mock_generate.await_count == 1
+    assert mock_generate.await_count == 6
+    assert sleep_delays == [1.0, 2.0, 1.0, 2.0]
     assert "timed out" in response.json()["detail"].lower()
 
 
 @pytest.mark.asyncio
-async def test_analyze_gemini_quota_exhausted_no_retry_returns_429(
+async def test_analyze_gemini_quota_exhausts_retries_and_fallback_returns_429(
     ai_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Quota/rate-limit error returns HTTP 429 without retrying."""
+    """429 errors retry with backoff across primary and fallback and return HTTP 429 if all fail."""
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(clothing_vision_service.asyncio, "sleep", fake_sleep)
     quota_err = genai_errors.APIError(
         429,
         {"error": {"code": 429, "message": "Quota exceeded"}},
@@ -465,22 +743,36 @@ async def test_analyze_gemini_quota_exhausted_no_retry_returns_429(
     )
 
     assert response.status_code == 429
-    assert mock_generate.await_count == 1
+    assert mock_generate.await_count == 6
+    assert sleep_delays == [1.0, 2.0, 1.0, 2.0]
     assert "quota" in response.json()["detail"].lower()
 
 
 @pytest.mark.asyncio
-async def test_analyze_gemini_unavailable_no_fallback_returns_503(
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (400, "API key not valid"),
+        (400, "Invalid JSON payload schema"),
+        (401, "Unauthorized"),
+        (403, "Permission denied"),
+    ],
+)
+async def test_analyze_permanent_gemini_errors_do_not_retry_or_fallback(
+    code: int,
+    message: str,
     ai_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Gemini 503 error returns HTTP 503 without retrying another model."""
-    server_err = genai_errors.APIError(
-        503,
-        {"error": {"code": 503, "message": "Model overloaded"}},
+    """Permanent client/auth/schema errors fail immediately with 1 attempt and no fallback."""
+    sleep_spy = AsyncMock()
+    monkeypatch.setattr(clothing_vision_service.asyncio, "sleep", sleep_spy)
+    perm_err = genai_errors.APIError(
+        code,
+        {"error": {"code": code, "message": message}},
         None,
     )
-    mock_generate = AsyncMock(side_effect=server_err)
+    mock_generate = AsyncMock(side_effect=perm_err)
     _install_mock_gemini_client(monkeypatch, mock_generate)
 
     response = await ai_client.post(
@@ -489,8 +781,9 @@ async def test_analyze_gemini_unavailable_no_fallback_returns_503(
         files={"image": ("shirt.jpg", _make_jpeg_bytes(), "image/jpeg")},
     )
 
-    assert response.status_code == 503
+    assert response.status_code == 502
     assert mock_generate.await_count == 1
+    sleep_spy.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -498,7 +791,9 @@ async def test_analyze_invalid_gemini_json_returns_502(
     ai_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Malformed JSON from Gemini returns 502 without leaking raw output."""
+    """Malformed JSON from Gemini returns 502 without retrying or leaking raw output."""
+    sleep_spy = AsyncMock()
+    monkeypatch.setattr(clothing_vision_service.asyncio, "sleep", sleep_spy)
     mock_res = MagicMock()
     mock_res.text = "Not valid JSON {{broken_output"
     mock_generate = AsyncMock(return_value=mock_res)
@@ -512,6 +807,7 @@ async def test_analyze_invalid_gemini_json_returns_502(
 
     assert response.status_code == 502
     assert mock_generate.await_count == 1
+    sleep_spy.assert_not_awaited()
     detail = response.json()["detail"]
     assert "invalid response" in detail.lower()
     assert "{{broken_output" not in detail

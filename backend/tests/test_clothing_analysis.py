@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.models.clothing_item import ClothingItem
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -45,6 +45,21 @@ def test_backend_app_does_not_import_rembg_or_onnxruntime():
 
     assert "rembg" not in sys.modules
     assert "onnxruntime" not in sys.modules
+
+
+def test_backend_ai_service_timeout_covers_ai_service_retries_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Default backend upstream timeout must exceed ai_service retry + fallback budget."""
+    monkeypatch.delenv("AI_SERVICE_TIMEOUT_SECONDS", raising=False)
+    assert Settings.model_fields["ai_service_timeout_seconds"].default == 95.0
+    fresh = Settings(
+        _env_file=None,
+        database_url="postgresql+asyncpg://user:pass@localhost:5432/test_db",
+        secret_key="test-secret",
+        gemini_api_key="test-key",
+    )
+    assert fresh.ai_service_timeout_seconds == 95.0
 
 
 @pytest.mark.asyncio

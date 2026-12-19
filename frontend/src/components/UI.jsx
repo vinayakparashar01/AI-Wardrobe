@@ -622,6 +622,11 @@ export function ClothingForm({
         setOriginalImagePreview(null);
         setImageFile(null);
         setImagePreview(null);
+      } else if (err.name === "AbortError") {
+        setAiStatus("error");
+        setAiError(
+          "AI image analysis timed out. You can retry analysis or continue with manual entry."
+        );
       } else if (err.name === "TypeError") {
         setAiStatus("error");
         setAiError(

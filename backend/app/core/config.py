@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     ai_service_url: str | None = None
     ai_service_secret: str | None = None
-    ai_service_timeout_seconds: float = 55.0
+    ai_service_timeout_seconds: float = 95.0
 
     allowed_origins: str = "*"
 

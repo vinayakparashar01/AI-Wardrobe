@@ -7,8 +7,11 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.6-flash"
-    gemini_timeout_seconds: float = 45.0
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_model: str = "gemini-3.8-flash"
+    gemini_timeout_seconds: float = 12.0
+    gemini_max_retries: int = 2
+    gemini_retry_backoff_seconds: float = 1.0
 
     ai_service_secret: str = ""
     enable_background_removal: bool = True

@@ -18,8 +18,11 @@ Copy `.env.example` to `.env` for local development (never commit real secrets):
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GEMINI_API_KEY` | Yes | — | Google Gemini API key |
-| `GEMINI_MODEL` | No | `gemini-3.6-flash` | Gemini model used for vision analysis |
-| `GEMINI_TIMEOUT_SECONDS` | No | `45.0` | Timeout in seconds for the single Gemini call |
+| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Primary Gemini model used for vision analysis |
+| `GEMINI_FALLBACK_MODEL` | No | `gemini-3.8-flash` | Fallback Gemini model tried after primary retries fail |
+| `GEMINI_TIMEOUT_SECONDS` | No | `12.0` | Timeout in seconds per Gemini API attempt |
+| `GEMINI_MAX_RETRIES` | No | `2` | Maximum exponential-backoff retries per model on transient errors |
+| `GEMINI_RETRY_BACKOFF_SECONDS` | No | `1.0` | Base delay in seconds for exponential backoff (`1.0s`, `2.0s`, …) |
 | `AI_SERVICE_SECRET` | Yes | — | Shared secret expected in `X-AI-Service-Secret` |
 | `ENABLE_BACKGROUND_REMOVAL` | No | `true` | Enable/disable `rembg` background removal |
 | `REMBG_MODEL` | No | `u2netp` | `rembg` model name (`u2netp` for lower RAM usage) |

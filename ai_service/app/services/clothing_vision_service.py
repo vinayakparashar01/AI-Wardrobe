@@ -8,9 +8,11 @@ import logging
 import os
 import sys
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 from fastapi import HTTPException, UploadFile, status
 from google import genai
 from google.genai import errors as genai_errors
@@ -292,70 +294,107 @@ def _remove_background_to_white_sync(image: Image.Image) -> Image.Image:
     return result
 
 
-async def _analyze_with_gemini_once(image_bytes: bytes) -> GeminiClothingAnalysisResult:
-    """Execute a single Gemini Vision request to validate and identify the clothing item."""
-    if not settings.gemini_api_key or settings.gemini_api_key.startswith("your-"):
-        logger.error("Gemini API key is not configured.")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="AI vision service is currently unavailable. Please enter details manually.",
-        )
+def _is_retryable_gemini_exception(exc: Exception) -> bool:
+    """Return True for transient Gemini API errors and network timeouts."""
+    if isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+            ConnectionError,
+            OSError,
+        ),
+    ):
+        return True
 
-    client = genai.Client(api_key=settings.gemini_api_key)
-    image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
+    if isinstance(exc, genai_errors.APIError):
+        code = exc.code or 0
+        return code in (408, 429) or 500 <= code < 600
 
-    try:
-        response = await asyncio.wait_for(
-            client.aio.models.generate_content(
-                model=settings.gemini_model,
-                contents=[_ANALYSIS_PROMPT, image_part],
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": GeminiClothingAnalysisResult,
-                    "thinking_config": {"thinking_budget": 0},
-                },
-            ),
-            timeout=settings.gemini_timeout_seconds,
-        )
+    return False
 
-    except (asyncio.TimeoutError, TimeoutError) as exc:
-        logger.warning(
-            "Gemini vision request timed out after %.1fs using model %s",
-            settings.gemini_timeout_seconds,
-            settings.gemini_model,
-        )
-        raise HTTPException(
+
+def _should_fallback_on_gemini_exception(exc: Exception) -> bool:
+    """Return True when primary model failure should fall back to the secondary model."""
+    if _is_retryable_gemini_exception(exc):
+        return True
+    if isinstance(exc, genai_errors.APIError) and exc.code == 404:
+        return True
+    return False
+
+
+def _describe_gemini_exception(exc: Exception) -> str:
+    """Return a concise, secret-free failure reason string for logging."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException)):
+        return f"timeout after {settings.gemini_timeout_seconds:.1f}s ({type(exc).__name__})"
+    if isinstance(exc, genai_errors.APIError):
+        status_label = f" ({exc.status})" if exc.status else ""
+        detail = (exc.message or str(exc)).strip()
+        return f"HTTP {exc.code}{status_label}: {detail}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _thinking_config_for_model(model_name: str) -> dict[str, object]:
+    """Return a model-compatible thinking_config for Gemini Vision requests."""
+    normalized = model_name.strip().lower().removeprefix("models/")
+
+    # Legacy Gemini 2.5 models use numeric thinking_budget instead of thinking_level.
+    if normalized.startswith("gemini-2.5"):
+        return {"thinking_budget": 0}
+
+    # Gemini 3.8 Flash rejects MINIMAL; use LOW for fast structured extraction.
+    if normalized.startswith("gemini-3.8"):
+        return {"thinking_level": "LOW"}
+
+    # Gemini 3.x Flash-Lite models support MINIMAL thinking level.
+    if "flash-lite" in normalized:
+        return {"thinking_level": "MINIMAL"}
+
+    return {"thinking_level": "LOW"}
+
+
+def _http_exception_for_gemini_failure(exc: Exception) -> HTTPException:
+    """Map the terminal Gemini failure to a safe client-facing HTTPException."""
+    if isinstance(exc, HTTPException):
+        return exc
+
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException)):
+        return HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI image analysis timed out. Please retry or continue with manual entry.",
-        ) from exc
+        )
 
-    except genai_errors.APIError as exc:
-        logger.warning("Gemini vision API error (%s): %s", exc.code, exc)
-
+    if isinstance(exc, genai_errors.APIError):
         if exc.code == 429:
-            raise HTTPException(
+            return HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Gemini AI quota limit reached. Please try again shortly or continue with manual entry.",
-            ) from exc
-
-        if exc.code in (404, 500, 502, 503, 504):
-            raise HTTPException(
+            )
+        if exc.code == 408:
+            return HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="AI image analysis timed out. Please retry or continue with manual entry.",
+            )
+        if exc.code == 404 or 500 <= (exc.code or 0) < 600:
+            return HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Gemini AI service is currently unavailable. Please retry or continue with manual entry.",
-            ) from exc
-
-        raise HTTPException(
+            )
+        return HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI vision service could not process this image. Please try another photo or enter details manually.",
-        ) from exc
+        )
 
-    except Exception as exc:
-        logger.warning("Unexpected error calling Gemini Vision API: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="AI vision service is currently unavailable. Please retry or continue with manual entry.",
-        ) from exc
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="AI vision service is currently unavailable. Please retry or continue with manual entry.",
+    )
 
+
+def _parse_gemini_response(response: object) -> GeminiClothingAnalysisResult:
+    """Validate and parse Gemini Vision structured JSON output."""
     raw_text = getattr(response, "text", None)
 
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -368,13 +407,164 @@ async def _analyze_with_gemini_once(image_bytes: bytes) -> GeminiClothingAnalysi
     try:
         cleaned_json = _strip_json_markdown_fences(raw_text)
         return GeminiClothingAnalysisResult.model_validate_json(cleaned_json)
-
     except (ValidationError, ValueError) as exc:
         logger.error("Failed to parse Gemini clothing analysis JSON: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI vision service returned an invalid response. Please try again or enter details manually.",
         ) from exc
+
+
+async def _call_gemini_model_with_retries(
+    client: genai.Client,
+    model_name: str,
+    role: str,
+    image_part: types.Part,
+) -> GeminiClothingAnalysisResult:
+    """Call a specific Gemini model with bounded exponential-backoff retries on transient errors."""
+    max_retries = max(0, settings.gemini_max_retries)
+    max_attempts = 1 + max_retries
+    base_backoff = max(0.0, settings.gemini_retry_backoff_seconds)
+
+    thinking_config = _thinking_config_for_model(model_name)
+
+    for attempt in range(1, max_attempts + 1):
+        started = time.perf_counter()
+        try:
+            response = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model_name,
+                    contents=[_ANALYSIS_PROMPT, image_part],
+                    config={
+                        "response_mime_type": "application/json",
+                        "response_schema": GeminiClothingAnalysisResult,
+                        "thinking_config": thinking_config,
+                    },
+                ),
+                timeout=settings.gemini_timeout_seconds,
+            )
+            elapsed = time.perf_counter() - started
+            parsed = _parse_gemini_response(response)
+            logger.info(
+                "Gemini vision succeeded (model=%s, role=%s, attempt=%d/%d, response_time=%.2fs)",
+                model_name,
+                role,
+                attempt,
+                max_attempts,
+                elapsed,
+            )
+            return parsed
+
+        except HTTPException as exc:
+            elapsed = time.perf_counter() - started
+            logger.warning(
+                "Gemini vision response invalid (model=%s, role=%s, attempt=%d/%d, response_time=%.2fs, reason=%s)",
+                model_name,
+                role,
+                attempt,
+                max_attempts,
+                elapsed,
+                exc.detail,
+            )
+            raise
+
+        except Exception as exc:
+            elapsed = time.perf_counter() - started
+            reason = _describe_gemini_exception(exc)
+            retryable = _is_retryable_gemini_exception(exc)
+
+            if retryable and attempt < max_attempts:
+                delay = base_backoff * (2 ** (attempt - 1))
+                logger.warning(
+                    "Gemini vision attempt failed; retrying in %.2fs (model=%s, role=%s, attempt=%d/%d, response_time=%.2fs, reason=%s)",
+                    delay,
+                    model_name,
+                    role,
+                    attempt,
+                    max_attempts,
+                    elapsed,
+                    reason,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+
+            logger.warning(
+                "Gemini vision attempt failed (model=%s, role=%s, attempt=%d/%d, response_time=%.2fs, retryable=%s, reason=%s)",
+                model_name,
+                role,
+                attempt,
+                max_attempts,
+                elapsed,
+                retryable,
+                reason,
+            )
+            raise
+
+    raise RuntimeError("Unreachable Gemini retry loop exit")
+
+
+async def _analyze_with_gemini(image_bytes: bytes) -> GeminiClothingAnalysisResult:
+    """Analyze clothing image using primary Gemini model with retries and fallback model."""
+    if not settings.gemini_api_key or settings.gemini_api_key.startswith("your-"):
+        logger.error("Gemini API key is not configured.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI vision service is currently unavailable. Please enter details manually.",
+        )
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
+
+    primary_model = (settings.gemini_model or "").strip() or "gemini-3.5-flash-lite"
+    fallback_model = (settings.gemini_fallback_model or "").strip()
+
+    try:
+        return await _call_gemini_model_with_retries(
+            client, primary_model, "primary", image_part
+        )
+    except HTTPException:
+        raise
+    except Exception as primary_exc:
+        if not _should_fallback_on_gemini_exception(primary_exc):
+            logger.error(
+                "Primary Gemini model %s failed with configuration/API validation error: %s",
+                primary_model,
+                _describe_gemini_exception(primary_exc),
+            )
+            raise _http_exception_for_gemini_failure(primary_exc) from primary_exc
+
+        if not fallback_model or fallback_model == primary_model:
+            raise _http_exception_for_gemini_failure(primary_exc) from primary_exc
+
+        logger.warning(
+            "Primary Gemini model %s failed (%s); falling back to %s",
+            primary_model,
+            _describe_gemini_exception(primary_exc),
+            fallback_model,
+        )
+
+        try:
+            return await _call_gemini_model_with_retries(
+                client, fallback_model, "fallback", image_part
+            )
+        except HTTPException:
+            raise
+        except Exception as fallback_exc:
+            reason = _describe_gemini_exception(fallback_exc)
+            if not _is_retryable_gemini_exception(fallback_exc):
+                logger.error(
+                    "Fallback Gemini model %s failed with configuration/API validation error: %s",
+                    fallback_model,
+                    reason,
+                )
+            else:
+                logger.error(
+                    "Fallback Gemini model %s failed after exhausting retries: %s",
+                    fallback_model,
+                    reason,
+                )
+            raise _http_exception_for_gemini_failure(fallback_exc) from fallback_exc
 
 
 async def _try_safe_background_removal(
@@ -522,7 +712,7 @@ async def analyze_clothing_image(image: UploadFile) -> ClothingAnalysisResponse:
         oriented_image,
     )
 
-    analysis = await _analyze_with_gemini_once(gemini_bytes)
+    analysis = await _analyze_with_gemini(gemini_bytes)
     _log_memory_usage("after Gemini")
     del gemini_bytes
 

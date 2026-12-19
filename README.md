@@ -79,13 +79,13 @@ Copy the `.env.example` inside each directory before running locally (never comm
 - `GEMINI_API_KEY`, `GEMINI_MODEL` — Used by `backend` for AI Outfit Recommendations
 - `AI_SERVICE_URL` — Base URL of `ai_service` (e.g., `http://127.0.0.1:8001` locally)
 - `AI_SERVICE_SECRET` — Shared secret matching `ai_service`
-- `AI_SERVICE_TIMEOUT_SECONDS` — Request timeout (default `55.0`)
+- `AI_SERVICE_TIMEOUT_SECONDS` — Request timeout (default `95.0`)
 - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `CLOUDINARY_FOLDER` — Cloudinary image storage
 - `ALLOWED_ORIGINS` — Comma-separated frontend origins
 - `ENVIRONMENT`, `HOST`, `PORT`
 
 ### `ai_service/.env`
-- `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_TIMEOUT_SECONDS`
+- `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-3.5-flash-lite`), `GEMINI_FALLBACK_MODEL` (default `gemini-3.8-flash`), `GEMINI_TIMEOUT_SECONDS` (default `12.0`), `GEMINI_MAX_RETRIES` (default `2`), `GEMINI_RETRY_BACKOFF_SECONDS` (default `1.0`)
 - `AI_SERVICE_SECRET` — Must match `backend`
 - `ENABLE_BACKGROUND_REMOVAL` — `true` (default) or `false` to skip `rembg` completely
 - `REMBG_MODEL` — Default `u2netp`

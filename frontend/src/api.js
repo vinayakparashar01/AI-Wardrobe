@@ -1,4 +1,5 @@
 const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
+const ANALYZE_CLOTHING_TIMEOUT_MS = 105_000;
 
 export function getImageUrl(path) {
   if (!path) return null;
@@ -9,23 +10,38 @@ export function getImageUrl(path) {
 }
 
 async function request(path, options = {}) {
+  const { timeoutMs, ...fetchOptions } = options;
   const token = localStorage.getItem("access_token");
-  const headers = { ...(options.headers || {}) };
+  const headers = { ...(fetchOptions.headers || {}) };
 
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
   if (
-    options.body &&
-    !(options.body instanceof FormData) &&
-    !(options.body instanceof URLSearchParams) &&
+    fetchOptions.body &&
+    !(fetchOptions.body instanceof FormData) &&
+    !(fetchOptions.body instanceof URLSearchParams) &&
     !headers["Content-Type"]
   ) {
     headers["Content-Type"] = "application/json";
   }
 
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const controller = timeoutMs && !fetchOptions.signal ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...fetchOptions,
+      headers,
+      signal: fetchOptions.signal || controller?.signal,
+    });
+  } finally {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
+  }
 
   if (!response.ok) {
     let errorMessage = `Request failed (${response.status})`;
@@ -116,6 +132,7 @@ export const api = {
     return request("/clothing-items/analyze", {
       method: "POST",
       body: formData,
+      timeoutMs: ANALYZE_CLOTHING_TIMEOUT_MS,
     });
   },
 
