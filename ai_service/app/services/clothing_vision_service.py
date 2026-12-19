@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+import ctypes
 import gc
 import logging
 import os
+import sys
 import threading
 from io import BytesIO
 from pathlib import Path
@@ -15,6 +17,11 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 from app.core.config import settings
 from app.schemas.clothing_analysis import (
@@ -418,8 +425,87 @@ async def _try_safe_background_removal(
         )
 
 
+def _get_windows_rss_mb() -> float | None:
+    """Return current process WorkingSetSize in MB on Windows via kernel32."""
+    from ctypes import wintypes
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_ProcessMemoryCounters),
+        wintypes.DWORD,
+    ]
+    kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    counters = _ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    handle = kernel32.GetCurrentProcess()
+    if not kernel32.K32GetProcessMemoryInfo(
+        handle, ctypes.byref(counters), counters.cb
+    ):
+        return None
+    return counters.WorkingSetSize / (1024 * 1024)
+
+
+def _get_process_rss_mb() -> float | None:
+    """Return current process RSS in MB using psutil when available, else stdlib."""
+    if psutil is not None:
+        try:
+            return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+        except Exception:
+            return None
+
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as statm:
+            fields = statm.read().split()
+        if len(fields) >= 2:
+            return (int(fields[1]) * os.sysconf("SC_PAGE_SIZE")) / (1024 * 1024)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    if os.name == "nt":
+        try:
+            return _get_windows_rss_mb()
+        except Exception:
+            return None
+
+    try:
+        import resource
+
+        max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        return max_rss / divisor
+    except Exception:
+        return None
+
+
+def _log_memory_usage(stage: str) -> None:
+    """Log current process RSS memory usage in MB for a workflow stage."""
+    rss_mb = _get_process_rss_mb()
+    if rss_mb is None:
+        logger.info("Memory usage %s: unavailable", stage)
+        return
+    logger.info("Memory usage %s: %.1f MB", stage, rss_mb)
+
+
 async def analyze_clothing_image(image: UploadFile) -> ClothingAnalysisResponse:
     """Validate an uploaded image, analyze with Gemini, and optionally remove background."""
+    _log_memory_usage("at start of image analysis")
     validate_image_file(image)
 
     raw_bytes = await image.read()
@@ -437,6 +523,7 @@ async def analyze_clothing_image(image: UploadFile) -> ClothingAnalysisResponse:
     )
 
     analysis = await _analyze_with_gemini_once(gemini_bytes)
+    _log_memory_usage("after Gemini")
     del gemini_bytes
 
     if not analysis.is_valid_garment:
@@ -458,10 +545,9 @@ async def analyze_clothing_image(image: UploadFile) -> ClothingAnalysisResponse:
         oriented_image,
         analysis.garment_presentation,
     )
+    _log_memory_usage("after background removal")
 
-    attributes = ClothingAnalysisAttributes.model_validate(
-        analysis.model_dump()
-    )
+    attributes = ClothingAnalysisAttributes.model_validate(analysis.model_dump())
 
     return ClothingAnalysisResponse(
         is_valid_garment=True,
